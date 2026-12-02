@@ -13,7 +13,8 @@ file keluaran ada di komputer Anda. Tidak ada telemetri dan tidak ada panggilan 
 
 | | |
 |---|---|
-| Input | drag & drop, pilih file, folder (batch); JPG/PNG/TIFF/BMP/PDF multi-halaman |
+| Input | drag & drop, pilih banyak file, folder (batch, rekursif); JPG/PNG/TIFF/BMP/PDF multi-halaman |
+| **Bulk (banyak file)** | antrean dengan status per file, ETA, paralel opsional, lanjut meski ada file gagal, batal kapan saja, tambah file saat batch berjalan, ekspor massal, riwayat multi-pilih |
 | Preprocessing | grayscale, hapus bayangan, kontras, denoise, binarisasi (none/otsu/sauvola/adaptive), deskew, koreksi perspektif, upscale otomatis; bisa dilihat hasilnya dan dimatikan |
 | Layout | urutan baca benar untuk multi-kolom, paragraf, tabel bergaris |
 | Confidence | per kata & baris; di bawah ambang (default 90%) di-highlight kuning |
@@ -55,6 +56,7 @@ model dari instalasi Tesseract sistem (biasanya versi "fast", sedikit kurang aku
 ```bash
 python -m localocr gui                                   # aplikasi desktop
 python -m localocr run scan.pdf foto.jpg folder/ --lang ind+eng --format txt,docx,json,pdf --out hasil/
+python -m localocr run folder_besar/ --format txt,pdf --workers 4 --skip-existing   # bulk: 4 file paralel, lanjutkan yang terputus
 python -m localocr run dok.png --save-history --password rahasia   # simpan ke riwayat terenkripsi
 python -m localocr history "kata kunci" --password rahasia
 python -m localocr eval tests/samples                    # hitung CER/WER
@@ -67,19 +69,40 @@ Anda (akurasi sebenarnya) atau dengan file `.txt` acuan.
 Pengaturan (`config.json`, atau dialog Pengaturan): engine, bahasa (`ind+eng`), ambang confidence, GPU
 (PaddleOCR), DPI PDF, folder data, dan semua opsi preprocessing.
 
+## Memproses banyak file (bulk)
+
+**GUI** — seret banyak file/folder ke jendela (atau *Buka file…* dengan multi-pilih, *Buka folder*). Panel
+**Antrean batch** (tab di samping Riwayat) menampilkan tiap file: ⏳ menunggu → ⚙ memproses → ✔ selesai / ✖ gagal
+(arahkan kursor ke ✖ untuk alasannya), jumlah halaman, confidence, dan perkiraan sisa waktu. Klik dua kali
+baris untuk membukanya. File yang gagal (rusak, PDF berpassword, dll.) **tidak menghentikan** yang lain, dan
+dirangkum di akhir. *Batalkan OCR* menghentikan sisa antrean. File yang diseret saat batch masih berjalan
+masuk ke batch berikutnya, tidak ditolak.
+
+- **Ekspor massal** (Ctrl+Shift+E, atau tombol di panel antrean): mengekspor semua dokumen terpilih di
+  Riwayat (Cmd/Shift+klik), atau seluruh antrean selesai bila tidak ada yang dipilih. Format dan folder dipilih
+  sekali; nama keluaran unik (`scan`, `scan_2`, …); koreksi manual ikut terekspor; satu dokumen bermasalah
+  tidak menggagalkan yang lain.
+- **Paralel**: *Pengaturan → File paralel (batch)*, atau `--workers N` di CLI. Hasilnya identik dengan mode
+  berurutan (diuji). Pada batch kecil di mesin uji 4-core: 1 pekerja ±8,8 dtk, 2 pekerja ±6,8 dtk, 4 pekerja
+  ±4,8 dtk (5 file) — percepatan nyata tetapi bukan linear, karena Tesseract sendiri sudah memakai beberapa
+  thread; lebih banyak pekerja juga berarti lebih banyak RAM.
+- **CLI**: `--skip-existing` melewati file yang keluarannya sudah ada (melanjutkan batch yang terputus);
+  nama keluaran dijamin unik walau ada file bernama sama di folder berbeda; ringkasan akhir
+  (`N berhasil, M gagal`) dan exit code 1 bila ada yang gagal.
+
 ## Struktur
 
 ```
 localocr/
   core/           models.py (struktur data), source.py (gambar/PDF), engine.py (Tesseract/Paddle),
-                  layout.py (kolom, paragraf, tabel), pipeline.py, edit.py
+                  layout.py (kolom, paragraf, tabel), pipeline.py, batch.py (bulk), edit.py
   preprocessing/  steps.py
   postprocess/    spell.py (saran ejaan)
   export/         txt, docx, json, pdf searchable
   storage/        db.py (SQLite + FTS5 + enkripsi)
   gui/            app.py, main_window.py, widgets.py
   evaluate.py     CER/WER        setup_models.py  (SATU-SATUNYA modul berjaringan, manual)
-tests/            87 tes; make_samples.py membuat sampel + teks acuan
+tests/            tes otomatis; make_samples.py membuat sampel + teks acuan
 ```
 
 Koordinat kata selalu dalam piksel **gambar asli**; transformasi preprocessing (perspektif, upscale,
@@ -149,7 +172,7 @@ terutama angka/simbol. Untuk dokumen penting, baca ulang bagian angka.
 
 ```bash
 python tests/make_samples.py      # (opsional) buat ulang sampel
-python -m pytest tests -q         # ±2 menit (87 tes)
+python -m pytest tests -q         # ±3 menit
 # tes GUI dirancang dilewati otomatis bila PySide6/library Qt sistem tidak bisa diimpor
 # (mekanisme itu belum diuji pada mesin tanpa library tersebut)
 ```

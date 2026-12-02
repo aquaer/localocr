@@ -64,9 +64,11 @@ class OCRPipeline:
             if src.kind == "pdf" and cfg.prefer_pdf_text_layer:
                 tl = src.text_layer_words(index, cfg.pdf_dpi)
                 if tl is not None:
-                    page = src._pdf[index]
+                    from .source import PDF_LOCK
+                    with PDF_LOCK:
+                        rect = src._pdf[index].rect
                     z = cfg.pdf_dpi / 72.0
-                    return self._from_text_layer(index, int(page.rect.width * z), int(page.rect.height * z), tl)
+                    return self._from_text_layer(index, int(rect.width * z), int(rect.height * z), tl)
             img, dpi_hint = src.render(index, cfg.pdf_dpi)
             return self.process_image(img, index, dpi_hint)
         except LocalOCRError:

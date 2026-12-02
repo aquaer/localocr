@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -14,6 +15,9 @@ from ..errors import CorruptFileError, OutOfMemoryOCRError
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 PDF_EXTS = {".pdf"}
 SUPPORTED_EXTS = IMAGE_EXTS | PDF_EXTS
+
+# PyMuPDF/MuPDF tidak dijamin thread-safe; semua akses PDF diserialkan (OCR-nya tetap paralel)
+PDF_LOCK = threading.RLock()
 
 Image.MAX_IMAGE_PIXELS = None  # batas kita sendiri (max_megapixels) menggantikan peringatan bom dekompresi
 
@@ -56,14 +60,15 @@ class DocumentSource:
 
     def _open_pdf(self) -> None:
         import pymupdf as fitz  # PyMuPDF
-        try:
-            self._pdf = fitz.open(stream=self.data, filetype="pdf")
-        except Exception as e:  # fitz melempar berbagai tipe error
-            raise CorruptFileError(f"PDF rusak atau tidak bisa dibuka: {self.name} ({e})") from e
-        if self._pdf.needs_pass:
-            raise CorruptFileError(f"PDF dilindungi password: {self.name}")
-        if self._pdf.page_count == 0:
-            raise CorruptFileError(f"PDF tidak berisi halaman: {self.name}")
+        with PDF_LOCK:
+            try:
+                self._pdf = fitz.open(stream=self.data, filetype="pdf")
+            except Exception as e:  # fitz melempar berbagai tipe error
+                raise CorruptFileError(f"PDF rusak atau tidak bisa dibuka: {self.name} ({e})") from e
+            if self._pdf.needs_pass:
+                raise CorruptFileError(f"PDF dilindungi password: {self.name}")
+            if self._pdf.page_count == 0:
+                raise CorruptFileError(f"PDF tidak berisi halaman: {self.name}")
 
     def _open_image(self) -> None:
         try:
@@ -100,12 +105,13 @@ class DocumentSource:
         z = dpi / 72.0
         self._guard(int(page.rect.width * z), int(page.rect.height * z))
         try:
-            pix = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+            with PDF_LOCK:
+                pix = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n).copy()
         except MemoryError as e:
             raise OutOfMemoryOCRError("Memori tidak cukup untuk merender halaman PDF; turunkan DPI PDF.") from e
         except Exception as e:
             raise CorruptFileError(f"Halaman {index + 1} PDF tidak bisa dirender: {e}") from e
-        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
         return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR) if pix.n == 3 else cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
 
     def _render_image(self, index: int) -> tuple[np.ndarray, Optional[float]]:
@@ -133,8 +139,9 @@ class DocumentSource:
         """Daftar (teks, bbox, block, line) dari teks asli PDF dalam piksel pada ``dpi``; None bila tak ada."""
         if self.kind != "pdf":
             return None
-        page = self._pdf[index]
-        words = page.get_text("words", sort=True)
+        with PDF_LOCK:
+            page = self._pdf[index]
+            words = page.get_text("words", sort=True)
         if sum(len(w[4]) for w in words) < min_chars:
             return None
         z = dpi / 72.0
@@ -146,4 +153,5 @@ class DocumentSource:
 
     def close(self) -> None:
         if self._pdf is not None:
-            self._pdf.close()
+            with PDF_LOCK:
+                self._pdf.close()

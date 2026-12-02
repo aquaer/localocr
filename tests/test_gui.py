@@ -37,14 +37,22 @@ def win(app, tmp_path, monkeypatch, pipeline):
     w.close()          # closeEvent menyimpan koreksi lalu menutup database
 
 
+def spin(app, seconds=0.0, cond=None):
+    """Putar event loop dengan time.sleep. JANGAN pakai QTest.qWait dalam loop: ia menahan GIL dan membuat
+    thread OCR kelaparan (tes jadi 5-10x lebih lambat; aplikasi asli dengan app.exec() tidak terpengaruh)."""
+    import time
+    t0 = time.time()
+    while (cond is not None and not cond()) or (cond is None and time.time() - t0 < seconds):
+        app.processEvents()
+        time.sleep(0.02)
+        assert time.time() - t0 < 120, "timeout"
+    app.processEvents()
+
+
 def run_and_wait(app, w, path):
     w.run_ocr([path])
-    while w.worker.isRunning():
-        app.processEvents()
-        QTest.qWait(20)
-    app.processEvents()
-    QTest.qWait(50)
-    app.processEvents()
+    spin(app, cond=lambda: not w.worker.isRunning())
+    spin(app, 0.1)
 
 
 def test_ocr_via_worker_loads_document_and_history(app, win, samples):
@@ -182,3 +190,113 @@ def test_deleting_open_doc_does_not_wipe_next_doc(app, win, samples, monkeypatch
     win.open_history_item(win.history.item(0))
     assert win.editor.toPlainText().startswith("Optical character recognition")
     assert win.page.edited is None
+
+
+# ======================================================================== bulk (banyak file)
+def wait_until(app, cond, timeout=90.0):
+    spin(app, cond=cond)
+
+
+def batch_files(tmp_path, samples):
+    bad = tmp_path / "rusak.png"
+    bad.write_bytes(b"bukan gambar" * 10)
+    return [samples / "clean_id.png", bad, samples / "clean_en.png", samples / "two_col.png"]
+
+
+def test_bulk_queue_shows_status_per_file(app, win, samples, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
+    win.cfg.workers = 2
+    win.run_ocr(batch_files(tmp_path, samples))
+    wait_until(app, lambda: not win.worker.isRunning() and win.history.count() == 3)
+    status = [win.queue.topLevelItem(i).text(1) for i in range(4)]
+    assert status == ["✔ Selesai", "✖ Gagal", "✔ Selesai", "✔ Selesai"]
+    assert win.queue.topLevelItem(1).toolTip(1)                                # alasan gagal tersedia
+    assert [win.queue.topLevelItem(i).text(2) for i in (0, 2, 3)] == ["1", "1", "1"]
+    assert all(win.queue.topLevelItem(i).text(3).endswith("%") for i in (0, 2, 3))
+    assert len(win.failures) == 1 and "rusak.png" in win.failures[0]
+    assert "3 berhasil, 1 gagal" in win.status_label.text()
+    assert len(win.queue_doc_ids()) == 3
+
+
+def test_open_any_finished_doc_from_queue(app, win, samples, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
+    win.run_ocr(batch_files(tmp_path, samples))
+    wait_until(app, lambda: not win.worker.isRunning() and win.history.count() == 3)
+    win.open_queue_item(win.queue.topLevelItem(3))                              # two_col.png
+    assert win.doc.name == "two_col.png" and win.editor.toPlainText().startswith("Koperasi desa")
+    win.open_queue_item(win.queue.topLevelItem(1))                              # baris gagal: tidak melakukan apa-apa
+    assert win.doc.name == "two_col.png"
+    win.open_queue_item(win.queue.topLevelItem(2))
+    assert win.editor.toPlainText().startswith("Optical character recognition")
+
+
+def test_bulk_export_unique_names_and_isolated_failures(app, win, samples, tmp_path, monkeypatch):
+    import docx
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
+    import shutil
+    (tmp_path / "sub").mkdir()
+    shutil.copy(samples / "clean_en.png", tmp_path / "sub" / "clean_en.png")
+    files = batch_files(tmp_path, samples) + [tmp_path / "sub" / "clean_en.png"]   # path berbeda, nama dokumen kembar
+    win.run_ocr(files)
+    wait_until(app, lambda: not win.worker.isRunning() and win.history.count() == 4)
+    ids = win.queue_doc_ids()
+    assert len(ids) == 4
+    out = tmp_path / "hasil"
+    written, problems = win.export_documents(ids, out, ["txt", "docx", "pdf"])
+    assert not problems and len(written) == 12
+    assert sorted(p.name for p in out.glob("*.txt")) == ["clean_en.txt", "clean_en_2.txt", "clean_id.txt", "two_col.txt"]
+    assert docx.Document(str(out / "two_col.docx")).paragraphs[0].text.startswith("Koperasi")
+    # satu dokumen hilang dari DB -> yang lain tetap diekspor, masalah dilaporkan
+    win.db.delete_document(ids[0])
+    out2 = tmp_path / "hasil2"
+    written2, problems2 = win.export_documents(ids, out2, ["txt"])
+    assert len(written2) == 3 and len(problems2) == 1
+
+
+def test_bulk_export_includes_manual_corrections(app, win, samples, tmp_path):
+    win.run_ocr([samples / "clean_en.png", samples / "clean_id.png"])
+    wait_until(app, lambda: not win.worker.isRunning() and win.history.count() == 2)
+    win.open_queue_item(win.queue.topLevelItem(0))
+    cur = win.editor.textCursor()
+    cur.setPosition(0); cur.movePosition(QTextCursor.EndOfWord, QTextCursor.KeepAnchor); cur.insertText("DIKOREKSI")
+    win.save_corrections()
+    written, problems = win.export_documents(win.queue_doc_ids(), tmp_path / "o", ["txt"])
+    assert not problems
+    assert (tmp_path / "o" / "clean_en.txt").read_text(encoding="utf-8").startswith("DIKOREKSI")
+
+
+def test_history_multiselect_delete(app, win, samples, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    win.run_ocr([samples / "clean_id.png", samples / "clean_en.png", samples / "two_col.png"])
+    wait_until(app, lambda: not win.worker.isRunning() and win.history.count() == 3)
+    assert len(win.selected_history_ids()) == 0
+    win.history.item(0).setSelected(True); win.history.item(2).setSelected(True)
+    assert len(win.selected_history_ids()) == 2
+    kept = win.history.item(1).data(Qt.UserRole)
+    win.delete_history_items(win.history.selectedItems())
+    assert win.history.count() == 1 and win.history.item(0).data(Qt.UserRole) == kept
+    assert [win.queue.topLevelItem(i).text(1) for i in range(3)].count("🗑 Dihapus") == 2
+
+
+def test_files_added_while_running_are_queued_not_rejected(app, win, samples):
+    win.run_ocr([samples / "clean_id.png", samples / "clean_en.png"])
+    win.run_ocr([samples / "two_col.png"])               # batch masih berjalan
+    assert win._pending == [samples / "two_col.png"]
+    wait_until(app, lambda: win.history.count() == 3 and not win.worker.isRunning())
+    assert win._pending == []
+    assert sorted(win.history.item(i).text().split("\n")[0] for i in range(3)) == ["clean_en.png", "clean_id.png", "two_col.png"]
+
+
+def test_cancel_marks_remaining_rows(app, win, samples):
+    win.cfg.workers = 1
+    win.run_ocr([samples / "clean_id.png", samples / "clean_en.png", samples / "two_col.png", samples / "scan.pdf"])
+    wait_until(app, lambda: win.history.count() >= 1)
+    win.cancel_ocr()
+    wait_until(app, lambda: not win.worker.isRunning())
+    states = [win.queue.topLevelItem(i).text(1) for i in range(4)]
+    assert "⊘ Dibatalkan" in states and "✔ Selesai" in states
+    assert "⏳ Menunggu" not in states and "⚙ Memproses" not in states

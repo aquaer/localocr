@@ -139,6 +139,9 @@ class SettingsDialog(QDialog):
         self.thr = QDoubleSpinBox(); self.thr.setRange(0, 100); self.thr.setSuffix(" %"); self.thr.setValue(cfg.confidence_threshold)
         self.gpu = QCheckBox("Gunakan GPU (hanya PaddleOCR)"); self.gpu.setChecked(cfg.use_gpu)
         self.pdf_dpi = QSpinBox(); self.pdf_dpi.setRange(100, 600); self.pdf_dpi.setValue(cfg.pdf_dpi)
+        import os
+        self.workers = QSpinBox(); self.workers.setRange(1, max(1, os.cpu_count() or 1)); self.workers.setValue(cfg.workers)
+        self.workers.setToolTip("Jumlah file yang diproses bersamaan pada batch. Lebih banyak = lebih cepat tetapi memakai lebih banyak RAM/CPU.")
         self.textlayer = QCheckBox("Pakai teks asli PDF bila ada"); self.textlayer.setChecked(cfg.prefer_pdf_text_layer)
         self.tables = QCheckBox("Deteksi tabel bergaris"); self.tables.setChecked(cfg.detect_tables)
         p = cfg.preprocess
@@ -153,7 +156,7 @@ class SettingsDialog(QDialog):
         b = QPushButton("Pilih…"); b.clicked.connect(self._pick)
         row = QHBoxLayout(); row.addWidget(self.data_dir); row.addWidget(b)
         f.addRow("Engine OCR", self.engine); f.addRow("Bahasa OCR", self.lang)
-        f.addRow("Ambang confidence", self.thr); f.addRow("", self.gpu); f.addRow("DPI render PDF", self.pdf_dpi)
+        f.addRow("Ambang confidence", self.thr); f.addRow("", self.gpu); f.addRow("DPI render PDF", self.pdf_dpi); f.addRow("File paralel (batch)", self.workers)
         f.addRow("", self.textlayer); f.addRow("", self.tables)
         f.addRow("", self.pre); f.addRow("", self.deskew); f.addRow("", self.persp); f.addRow("", self.upscale)
         f.addRow("", self.shadow); f.addRow("", self.denoise); f.addRow("Binarisasi", self.binarize)
@@ -170,7 +173,7 @@ class SettingsDialog(QDialog):
     def apply(self) -> None:
         c, p = self.cfg, self.cfg.preprocess
         c.engine = self.engine.currentText(); c.languages = self.lang.text().strip() or c.languages
-        c.confidence_threshold = self.thr.value(); c.use_gpu = self.gpu.isChecked(); c.pdf_dpi = self.pdf_dpi.value()
+        c.confidence_threshold = self.thr.value(); c.use_gpu = self.gpu.isChecked(); c.pdf_dpi = self.pdf_dpi.value(); c.workers = self.workers.value()
         c.prefer_pdf_text_layer = self.textlayer.isChecked(); c.detect_tables = self.tables.isChecked()
         p.enabled = self.pre.isChecked(); p.deskew = self.deskew.isChecked(); p.perspective = self.persp.isChecked()
         p.upscale = self.upscale.isChecked(); p.remove_shadow = self.shadow.isChecked(); p.denoise = self.denoise.isChecked()

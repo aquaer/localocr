@@ -59,9 +59,15 @@ def export_pdf(doc: DocumentResult, path: Path, source: DocumentSource, cfg: Con
     """PDF searchable: gambar halaman + lapisan teks tak terlihat pada posisi kata."""
     import cv2
     import pymupdf as fitz
+    from ..core.source import PDF_LOCK
+    with PDF_LOCK:   # MuPDF tidak thread-safe; kunci re-entrant sehingga source.render boleh dipanggil di dalam
+        return _write_pdf(doc, path, source, cfg, cv2, fitz)
+
+
+def _write_pdf(doc, path, source, cfg, cv2, fitz) -> Path:
     out = fitz.open()
     font = fitz.Font("helv")
-    for page in doc.pages:
+    for page in doc.pages:        # satu halaman dalam memori pada satu waktu (PDF ratusan halaman tetap aman)
         img, dpi_hint = source.render(page.index, cfg.pdf_dpi)
         dpi = dpi_hint if (dpi_hint and dpi_hint >= 72) else 300.0
         h, w = img.shape[:2]

@@ -41,6 +41,7 @@ class Config:
     prefer_pdf_text_layer: bool = True  # pakai teks asli PDF bila ada
     detect_tables: bool = True
     max_megapixels: float = 150.0
+    workers: int = 1                    # jumlah file diproses paralel pada batch
     data_dir: str = "data"              # database + hasil ekspor
     models_dir: str = "models"
     preprocess: PreprocessConfig = field(default_factory=PreprocessConfig)

@@ -23,7 +23,9 @@ def _collect(inputs: list[str]) -> list[Path]:
 
 
 def cmd_run(args, cfg: Config) -> int:
+    from .core.batch import assign_stems, run_batch
     from .core.pipeline import OCRPipeline
+    from .core.source import DocumentSource
     from .export import export_document
     if args.lang:
         cfg.languages = args.lang
@@ -33,35 +35,72 @@ def cmd_run(args, cfg: Config) -> int:
         cfg.preprocess.enabled = False
     if args.binarize:
         cfg.preprocess.binarize = args.binarize
-    files = _collect(args.inputs)
+    files = list(dict.fromkeys(_collect(args.inputs)))        # buang duplikat, pertahankan urutan
     if not files:
         print("Tidak ada file masukan yang didukung.", file=sys.stderr)
         return 2
-    pipe = OCRPipeline(cfg)
+    formats = [f.strip() for f in args.format.split(",") if f.strip()]
     out_dir = Path(args.out) if args.out else cfg.output_path
     out_dir.mkdir(parents=True, exist_ok=True)
-    formats = [f.strip() for f in args.format.split(",") if f.strip()]
+    stems = assign_stems(files)                               # scan.png & scan.pdf -> scan, scan_2 (tidak saling menimpa)
+
+    skipped = 0
+    if args.skip_existing:
+        todo = []
+        for f in files:
+            if all((out_dir / f"{stems[str(f)]}.{fmt}").exists() for fmt in formats):
+                skipped += 1
+            else:
+                todo.append(f)
+        files = todo
+        if skipped:
+            print(f"[LEWATI] {skipped} file sudah punya keluaran ({args.format}).")
+        if not files:
+            return 0
+
     store = None
     if args.save_history:
         from .storage.db import Database
         store = Database(cfg.db_path, password=args.password)
-    rc = 0
-    for f in files:
+    workers = args.workers if args.workers else cfg.workers
+    pipe = OCRPipeline(cfg)
+    n = len(files)
+    processed = 0
+    export_failures: list[tuple[str, str]] = []
+
+    def on_done(i, path, doc, data):
+        nonlocal processed
+        processed += 1
+        base = out_dir / stems[path]
         try:
-            doc = pipe.process_file(f)
-        except LocalOCRError as e:
-            print(f"[GAGAL] {f}: {e}", file=sys.stderr)
-            rc = 1
-            continue
-        from .core.source import DocumentSource
-        written = export_document(doc, out_dir / Path(f).stem, formats, DocumentSource.from_path(f, cfg.max_megapixels), cfg)
+            written = export_document(doc, base, formats, DocumentSource(data, Path(path).name, cfg.max_megapixels), cfg)
+        except Exception as e:                                # gagal ekspor satu file tidak menghentikan batch
+            export_failures.append((path, f"ekspor gagal: {e}"))
+            print(f"[GAGAL] {path}: ekspor gagal: {e}", file=sys.stderr)
+            return
         flagged = sum(1 for p in doc.pages for w in p.words if w.conf < cfg.confidence_threshold)
         total = sum(len(p.words) for p in doc.pages)
-        print(f"[OK] {f}: {len(doc.pages)} hal, {total} kata, conf rata-rata {doc.mean_conf:.1f}%, "
-              f"{flagged} kata < {cfg.confidence_threshold:.0f}% perlu diperiksa -> {', '.join(str(p) for p in written)}")
+        print(f"[{processed}/{n}] OK {path}: {len(doc.pages)} hal, {total} kata, "
+              f"conf {doc.mean_conf:.1f}%, {flagged} kata < {cfg.confidence_threshold:.0f}% perlu diperiksa "
+              f"-> {', '.join(p.name for p in written)}")
         if store:
-            store.add_document(doc, Path(f).read_bytes())
-    return rc
+            store.add_document(doc, data)
+
+    def on_fail(i, path, msg):
+        nonlocal processed
+        processed += 1
+        print(f"[GAGAL] {path}: {msg}", file=sys.stderr)
+
+    summary = run_batch(pipe, files, workers, on_done=on_done, on_fail=on_fail)
+    failed = summary.failed + export_failures
+    print(f"\nSelesai: {len(summary.ok) - len(export_failures)} berhasil, {len(failed)} gagal"
+          f"{f', {skipped} dilewati' if skipped else ''} dalam {summary.elapsed:.1f} dtk "
+          f"(pekerja paralel: {min(workers, n)}). Keluaran: {out_dir}")
+    if failed:
+        print("File gagal:", file=sys.stderr)
+        for p, m in failed:
+            print(f"  - {p}: {m}", file=sys.stderr)
+    return 1 if failed else 0
 
 
 def cmd_setup_models(args, cfg: Config) -> int:
@@ -100,6 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--format", default="txt,json", help="txt,docx,json,pdf (pisah koma)")
     r.add_argument("--no-preprocess", action="store_true")
     r.add_argument("--binarize", choices=["none", "otsu", "sauvola", "adaptive"])
+    r.add_argument("--workers", type=int, default=0, help="jumlah file diproses paralel (default: dari config, 1)")
+    r.add_argument("--skip-existing", action="store_true", help="lewati file yang keluarannya sudah ada (lanjutkan batch)")
     r.add_argument("--save-history", action="store_true", help="simpan juga ke database lokal")
     r.add_argument("--password", help="password database terenkripsi")
     r.set_defaults(fn=cmd_run)

@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDockWidget, QHeaderView, QProgressDialog, QTreeWidget, QTreeWidgetItem, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QSplitter, QTextEdit, QToolBar, QVBoxLayout, QWidget)
 
 from ..config import Config
+from ..core.batch import BatchSummary, run_batch, unique_stem
 from ..core.edit import replace_word
 from ..core.models import DocumentResult, EditedItem, PageResult
 from ..core.pipeline import OCRPipeline
@@ -31,40 +33,31 @@ _TOKEN = re.compile(r"\S+")
 
 
 class OcrWorker(QThread):
-    """Menjalankan OCR di thread terpisah agar GUI tetap responsif."""
-    progress = Signal(int, int, str)
-    doc_done = Signal(object, object)    # DocumentResult, bytes file sumber
-    file_failed = Signal(str, str)
+    """Menjalankan batch OCR di thread terpisah agar GUI tetap responsif. Sinyal selalu tiba di thread GUI."""
+    file_started = Signal(int, str)
+    page_progress = Signal(int, int, int)       # indeks file, halaman selesai, total halaman
+    doc_done = Signal(int, str, object, object)  # indeks, path, DocumentResult, bytes file sumber
+    file_failed = Signal(int, str, str)
+    batch_finished = Signal(object)              # BatchSummary
 
-    def __init__(self, pipeline: OCRPipeline, paths: list[Path], parent=None):
+    def __init__(self, pipeline: OCRPipeline, paths: list[Path], workers: int = 1, parent=None):
         super().__init__(parent)
-        self.pipeline, self.paths = pipeline, paths
+        self.pipeline, self.paths, self.workers = pipeline, paths, workers
         self._cancel = False
 
     def cancel(self) -> None:
         self._cancel = True
 
     def run(self) -> None:
-        total = len(self.paths)
-        for k, p in enumerate(self.paths):
-            if self._cancel:
-                break
-            try:
-                data = Path(p).read_bytes()
-                src = DocumentSource(data, Path(p).name, self.pipeline.cfg.max_megapixels)
-                try:
-                    doc = self.pipeline.process_source(
-                        src, lambda i, n, m, k=k: self.progress.emit(k, total, f"[{k + 1}/{total}] {m}"),
-                        lambda: self._cancel)
-                finally:
-                    src.close()
-                self.doc_done.emit(doc, data)
-            except (LocalOCRError, OSError) as e:
-                log.warning("Gagal: %s: %s", p, e)
-                self.file_failed.emit(str(p), str(e))
-            except Exception as e:  # jangan biarkan thread mati diam-diam
-                log.exception("Error tak terduga pada %s", p)
-                self.file_failed.emit(str(p), f"Error tak terduga: {e}")
+        try:
+            summary = run_batch(
+                self.pipeline, self.paths, self.workers,
+                on_start=self.file_started.emit, on_progress=self.page_progress.emit,
+                on_done=self.doc_done.emit, on_fail=self.file_failed.emit, cancel=lambda: self._cancel)
+        except Exception as e:  # jangan biarkan thread mati diam-diam
+            log.exception("Batch gagal total")
+            summary = BatchSummary(failed=[("(batch)", f"Error tak terduga: {e}")])
+        self.batch_finished.emit(summary)
 
 
 class MainWindow(QMainWindow):
@@ -86,6 +79,12 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._dirty = False
         self._editor_page: Optional[PageResult] = None   # halaman yang isinya sedang ada di editor
+        self._pending: list[Path] = []                    # file yang ditambahkan saat OCR masih berjalan
+        self._rows: list[QTreeWidgetItem] = []            # baris antrean batch yang sedang/terakhir berjalan
+        self.failures: list[str] = []
+        self._first_loaded = False
+        self._batch_t0 = 0.0
+        self._batch_done = 0
 
         # -- tengah: gambar | editor + saran -----------------------------------------
         self.view = PageView()
@@ -114,12 +113,39 @@ class MainWindow(QMainWindow):
         self.search = QLineEdit(); self.search.setPlaceholderText("Cari di riwayat (teks penuh)…")
         self.search.textChanged.connect(self.refresh_history)
         self.history = QListWidget()
+        self.history.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.history.itemDoubleClicked.connect(self.open_history_item)
         self.history.setContextMenuPolicy(Qt.CustomContextMenu)
         self.history.customContextMenuRequested.connect(self.history_menu)
         hw = QWidget(); hl = QVBoxLayout(hw); hl.addWidget(self.search); hl.addWidget(self.history)
         self.dock = QDockWidget("Riwayat", self); self.dock.setWidget(hw)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.dock)
+
+        # -- antrean batch (dock kiri, tab bersebelahan dengan riwayat) -----------------------
+        self.queue = QTreeWidget()
+        self.queue.setHeaderLabels(["Berkas", "Status", "Hal", "Conf"])
+        self.queue.setRootIsDecorated(False)
+        self.queue.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        hdr = self.queue.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)               # nama berkas: sisa ruang
+        for col in (1, 2, 3):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeToContents)  # status/hal/conf: sesuai isi
+        self.queue.setTextElideMode(Qt.ElideMiddle)
+        self.queue.setMinimumWidth(340)
+        self.queue.itemDoubleClicked.connect(self.open_queue_item)
+        self.queue_info = QLabel("Antrean kosong. Seret banyak file/folder ke jendela.")
+        self.queue_info.setWordWrap(True)
+        self.queue_info.setMinimumHeight(self.queue_info.fontMetrics().lineSpacing() * 3)   # 2-3 baris tidak terpotong
+        qb = QHBoxLayout()
+        b1 = QPushButton("Ekspor semua selesai…"); b1.clicked.connect(self.export_queue)
+        b2 = QPushButton("Bersihkan"); b2.clicked.connect(self.clear_queue)
+        qb.addWidget(b1); qb.addWidget(b2)
+        qw = QWidget(); ql = QVBoxLayout(qw); ql.addWidget(self.queue_info); ql.addWidget(self.queue); ql.addLayout(qb)
+        self.qdock = QDockWidget("Antrean batch", self); self.qdock.setWidget(qw)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self.qdock)
+        self.tabifyDockWidget(self.dock, self.qdock)
+        self.qdock.raise_()
 
         self._build_actions()
         self.progress_bar = QProgressBar(); self.progress_bar.setMaximumWidth(260); self.progress_bar.hide()
@@ -141,6 +167,7 @@ class MainWindow(QMainWindow):
         self.a_folder = act("Buka folder (batch)…", self.open_folder_dialog)
         self.a_save = act("Simpan koreksi", self.save_corrections, QKeySequence.Save)
         self.a_export = act("Ekspor…", self.export_dialog, "Ctrl+E")
+        self.a_export_bulk = act("Ekspor massal…", self.export_bulk, "Ctrl+Shift+E")
         self.a_prev = act("◀ Halaman", lambda: self.show_page(self.page_idx - 1), "PgUp")
         self.a_next = act("Halaman ▶", lambda: self.show_page(self.page_idx + 1), "PgDown")
         self.a_fit = act("Pas layar", self.view.fit, "Ctrl+0")
@@ -153,7 +180,7 @@ class MainWindow(QMainWindow):
         self.a_cancel = act("Batalkan OCR", self.cancel_ocr)
 
         tb = QToolBar("Utama"); tb.setMovable(False); self.addToolBar(tb)
-        for a in (self.a_open, self.a_folder, self.a_save, self.a_export): tb.addAction(a)
+        for a in (self.a_open, self.a_folder, self.a_save, self.a_export, self.a_export_bulk): tb.addAction(a)
         tb.addSeparator()
         for a in (self.a_prev, self.a_next): tb.addAction(a)
         self.page_label = QLabel("  –  "); tb.addWidget(self.page_label)
@@ -164,7 +191,7 @@ class MainWindow(QMainWindow):
         self.a_cancel.setEnabled(False)
 
         m = self.menuBar().addMenu("&Berkas")
-        for a in (self.a_open, self.a_folder, self.a_save, self.a_export): m.addAction(a)
+        for a in (self.a_open, self.a_folder, self.a_save, self.a_export, self.a_export_bulk): m.addAction(a)
         m.addSeparator(); m.addAction("Keluar", self.close, "Ctrl+Q")
         m2 = self.menuBar().addMenu("&Alat")
         for a in (self.a_redo, self.a_report, self.a_settings): m2.addAction(a)
@@ -209,51 +236,131 @@ class MainWindow(QMainWindow):
         return self.pipeline
 
     def run_ocr(self, paths: list[Path]) -> None:
+        paths = [Path(p) for p in dict.fromkeys(Path(p) for p in paths)]
         if not paths:
             self.status_label.setText("Tidak ada file yang didukung.")
             return
-        if self.worker and self.worker.isRunning():
-            QMessageBox.information(self, "LocalOCR", "OCR sedang berjalan. Tunggu atau batalkan dulu.")
+        if self.worker and self.worker.isRunning():       # tambahkan ke batch berikutnya, jangan ditolak
+            self._pending.extend(p for p in paths if p not in self._pending)
+            self.status_label.setText(f"{len(self._pending)} file menunggu batch berikutnya (OCR sedang berjalan).")
             return
         pipe = self.get_pipeline()
         if pipe is None:
             return
         self.commit_editor()
-        self.failures: list[str] = []
-        self.worker = OcrWorker(pipe, paths, self)
-        self.worker.progress.connect(self.on_progress)
+        self.failures = []
+        self._first_loaded = False
+        self._batch_t0, self._batch_done = time.time(), 0
+        self.queue.clear()
+        self._rows = []
+        for p in paths:
+            it = QTreeWidgetItem([p.name, "⏳ Menunggu", "", ""])
+            it.setToolTip(0, str(p))
+            self.queue.addTopLevelItem(it)
+            self._rows.append(it)
+        self.qdock.raise_()
+        self.worker = OcrWorker(pipe, paths, self.cfg.workers, self)
+        self.worker.file_started.connect(self.on_file_started)
+        self.worker.page_progress.connect(self.on_page_progress)
         self.worker.doc_done.connect(self.on_doc_done)
         self.worker.file_failed.connect(self.on_file_failed)
-        self.worker.finished.connect(self.on_ocr_finished)
-        self._first_loaded = False
+        self.worker.batch_finished.connect(self.on_batch_finished)
         self.progress_bar.setRange(0, len(paths)); self.progress_bar.setValue(0); self.progress_bar.show()
+        self._update_queue_info(len(paths))
         self.a_cancel.setEnabled(True)
         self.worker.start()
 
     def cancel_ocr(self):
         if self.worker:
             self.worker.cancel()
-            self.status_label.setText("Membatalkan…")
+            self._pending.clear()
+            self.status_label.setText("Membatalkan… (file yang sedang diproses diselesaikan/dibuang)")
 
-    def on_progress(self, k: int, total: int, msg: str):
-        self.progress_bar.setRange(0, total); self.progress_bar.setValue(k)
-        self.status_label.setText(msg)
+    def _set_row(self, i: int, status: Optional[str] = None, pages: Optional[str] = None, conf: Optional[str] = None,
+                 tip: Optional[str] = None, doc_id: Optional[int] = None) -> None:
+        if not (0 <= i < len(self._rows)):
+            return
+        it = self._rows[i]
+        for col, val in ((1, status), (2, pages), (3, conf)):
+            if val is not None:
+                it.setText(col, val)
+        if tip is not None:
+            it.setToolTip(1, tip)
+        if doc_id is not None:
+            it.setData(0, Qt.UserRole, doc_id)
 
-    def on_doc_done(self, doc: DocumentResult, data: bytes):
-        self.db.add_document(doc, data)
+    def _update_queue_info(self, total: int) -> None:
+        done = self._batch_done
+        txt = f"{done}/{total} file selesai"
+        if 0 < done < total:
+            remain = (time.time() - self._batch_t0) / done * (total - done)
+            txt += f" · sisa ±{int(remain // 60)}m {int(remain % 60):02d}d"
+        if self.failures:
+            txt += f" · {len(self.failures)} gagal"
+        self.queue_info.setText(txt)
+        self.progress_bar.setValue(done)
+        self.status_label.setText(txt)
+
+    def on_file_started(self, i: int, path: str):
+        self._set_row(i, status="⚙ Memproses")
+
+    def on_page_progress(self, i: int, done: int, total: int):
+        self._set_row(i, pages=f"{done}/{total}")
+
+    def on_doc_done(self, i: int, path: str, doc: DocumentResult, data: bytes):
+        doc_id = self.db.add_document(doc, data)
+        self._batch_done += 1
+        self._set_row(i, status="✔ Selesai", pages=str(len(doc.pages)), conf=f"{doc.mean_conf:.0f}%", doc_id=doc_id)
+        self._update_queue_info(len(self._rows))
         self.refresh_history()
-        if not self._first_loaded:       # tampilkan dokumen pertama; sisanya ada di riwayat
+        if not self._first_loaded:       # tampilkan dokumen pertama yang selesai; sisanya dibuka dari antrean/riwayat
             self._first_loaded = True
             self.load_document(doc, data)
 
-    def on_file_failed(self, path: str, msg: str):
+    def on_file_failed(self, i: int, path: str, msg: str):
+        self._batch_done += 1
         self.failures.append(f"{Path(path).name}: {msg}")
+        self._set_row(i, status="✖ Gagal", tip=msg)
+        self._update_queue_info(len(self._rows))
 
-    def on_ocr_finished(self):
+    def on_batch_finished(self, summary: BatchSummary):
         self.progress_bar.hide(); self.a_cancel.setEnabled(False)
-        self.status_label.setText("Selesai." if not self.failures else f"Selesai dengan {len(self.failures)} kegagalan.")
+        self.status_label.setText(summary.line() + ".")
+        self.queue_info.setText(summary.line() + ". Klik dua kali baris untuk membuka.")
+        if summary.cancelled:
+            for it in self._rows:
+                if it.text(1) in ("⏳ Menunggu", "⚙ Memproses"):
+                    it.setText(1, "⊘ Dibatalkan")
         if self.failures:
-            QMessageBox.warning(self, "Sebagian file gagal", "\n\n".join(self.failures))
+            QMessageBox.warning(self, f"{len(self.failures)} file gagal",
+                                "\n\n".join(self.failures[:30]) + ("\n\n…" if len(self.failures) > 30 else ""))
+        if self._pending and not summary.cancelled:
+            nxt, self._pending = self._pending, []
+            QTimer.singleShot(0, lambda: self.run_ocr(nxt))
+
+    # -- antrean ------------------------------------------------------------------------------
+    def open_queue_item(self, item: QTreeWidgetItem, _col: int = 0) -> None:
+        doc_id = item.data(0, Qt.UserRole)
+        if doc_id is None:
+            return
+        try:
+            doc, data = self.db.get_document(doc_id)
+        except (KeyError, LocalOCRError) as e:
+            QMessageBox.warning(self, "Antrean", f"Dokumen tidak bisa dibuka (mungkin sudah dihapus): {e}")
+            return
+        self.load_document(doc, data)
+
+    def queue_doc_ids(self, selected_only: bool = False) -> list[int]:
+        items = self.queue.selectedItems() if selected_only else [self.queue.topLevelItem(i)
+                                                                  for i in range(self.queue.topLevelItemCount())]
+        return [it.data(0, Qt.UserRole) for it in items if it.data(0, Qt.UserRole) is not None]
+
+    def clear_queue(self) -> None:
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "Antrean", "OCR sedang berjalan; batalkan dulu untuk membersihkan antrean.")
+            return
+        self.queue.clear(); self._rows = []
+        self.queue_info.setText("Antrean kosong. Seret banyak file/folder ke jendela.")
 
     def redo_ocr(self):
         if self.doc is None or self.src is None:
@@ -556,27 +663,46 @@ class MainWindow(QMainWindow):
             return
         self.load_document(doc, data)
 
+    def selected_history_ids(self) -> list[int]:
+        return [it.data(Qt.UserRole) for it in self.history.selectedItems()]
+
     def history_menu(self, pos) -> None:
         item = self.history.itemAt(pos)
         if not item:
             return
+        if not item.isSelected():
+            self.history.clearSelection(); item.setSelected(True)
+        n = len(self.history.selectedItems())
         m = QMenu(self)
-        m.addAction("Buka", lambda: self.open_history_item(item))
-        m.addAction("Hapus", lambda: self.delete_history_item(item))
+        if n == 1:
+            m.addAction("Buka", lambda: self.open_history_item(item))
+        m.addAction(f"Ekspor yang dipilih ({n})…", lambda: self.export_bulk(self.selected_history_ids()))
+        m.addAction(f"Hapus yang dipilih ({n})", lambda: self.delete_history_items(self.history.selectedItems()))
         m.exec(self.history.mapToGlobal(pos))
 
     def delete_history_item(self, item: QListWidgetItem) -> None:
-        if QMessageBox.question(self, "Hapus", "Hapus dokumen ini dari riwayat?") != QMessageBox.Yes:
+        self.delete_history_items([item])
+
+    def delete_history_items(self, items: list[QListWidgetItem]) -> None:
+        if not items:
             return
-        doc_id = item.data(Qt.UserRole)
-        self.db.delete_document(doc_id)
-        if self.doc and self.doc.doc_id == doc_id:
+        msg = "Hapus dokumen ini dari riwayat?" if len(items) == 1 else f"Hapus {len(items)} dokumen dari riwayat?"
+        if QMessageBox.question(self, "Hapus", msg) != QMessageBox.Yes:
+            return
+        ids = [it.data(Qt.UserRole) for it in items]
+        for doc_id in ids:
+            self.db.delete_document(doc_id)
+        if self.doc and self.doc.doc_id in ids:
             self.doc, self.src, self.page_img = None, None, None
             self._loading = True
             self.editor.clear()
             self._loading = False
             self._editor_page, self._dirty = None, False
             self.view.set_page(None, None, 0); self.page_label.setText("  –  ")
+        for i in range(self.queue.topLevelItemCount()):          # antrean: tandai yang dihapus
+            it = self.queue.topLevelItem(i)
+            if it.data(0, Qt.UserRole) in ids:
+                it.setData(0, Qt.UserRole, None); it.setText(1, "🗑 Dihapus")
         self.refresh_history()
 
     # ===================================================================== ekspor / laporan / pengaturan
@@ -597,6 +723,71 @@ class MainWindow(QMainWindow):
             return
         QApplication.restoreOverrideCursor()
         QMessageBox.information(self, "Ekspor selesai", "\n".join(str(f) for f in files))
+
+    def export_documents(self, doc_ids: list[int], folder: Path, formats: list[str],
+                         progress: Optional[QProgressDialog] = None) -> tuple[list[Path], list[str]]:
+        """Ekspor banyak dokumen dari database ke ``folder``. Nama berkas unik; kegagalan satu dokumen tidak
+        menghentikan yang lain. Mengembalikan (berkas ditulis, daftar pesan kegagalan)."""
+        written: list[Path] = []
+        problems: list[str] = []
+        used: set[str] = set()
+        folder.mkdir(parents=True, exist_ok=True)
+        for k, doc_id in enumerate(doc_ids):
+            if progress is not None:
+                progress.setValue(k)
+                if progress.wasCanceled():
+                    problems.append("Dibatalkan pengguna.")
+                    break
+                QApplication.processEvents()
+            src = None
+            try:
+                doc, data = self.db.get_document(doc_id)
+                stem = unique_stem(doc.name, used)
+                if progress is not None:
+                    progress.setLabelText(f"{k + 1}/{len(doc_ids)}: {doc.name}")
+                fmts = list(formats)
+                if "pdf" in fmts and not data:
+                    fmts.remove("pdf")
+                    problems.append(f"{doc.name}: file sumber tidak tersimpan, PDF dilewati.")
+                src = DocumentSource(data, doc.name, self.cfg.max_megapixels) if data else None
+                written += export_document(doc, folder / stem, fmts, src, self.cfg)
+            except Exception as e:           # satu dokumen bermasalah tidak boleh menggagalkan seluruh ekspor
+                log.warning("Ekspor dokumen %s gagal: %s", doc_id, e)
+                problems.append(f"dokumen #{doc_id}: {e}")
+            finally:
+                if src is not None:
+                    src.close()
+        if progress is not None:
+            progress.setValue(len(doc_ids))
+        return written, problems
+
+    def export_queue(self) -> None:
+        ids = self.queue_doc_ids(selected_only=bool(self.queue.selectedItems())) or self.queue_doc_ids()
+        self.export_bulk(ids)
+
+    def export_bulk(self, doc_ids: Optional[list[int]] = None) -> None:
+        """Ekspor banyak dokumen sekaligus: pilihan di riwayat, kalau tidak ada maka seluruh antrean yang selesai."""
+        if not isinstance(doc_ids, list):          # dipanggil dari toolbar (argumen 'checked' dari sinyal)
+            doc_ids = self.selected_history_ids() or self.queue_doc_ids()
+        if not doc_ids:
+            QMessageBox.information(self, "Ekspor massal",
+                                    "Tidak ada dokumen. Pilih beberapa dokumen di Riwayat (Cmd/Shift+klik) "
+                                    "atau jalankan OCR batch terlebih dahulu.")
+            return
+        self.commit_editor()
+        dlg = ExportDialog(str(self.cfg.output_path), self)
+        dlg.setWindowTitle(f"Ekspor {len(doc_ids)} dokumen")
+        if not dlg.exec() or not dlg.formats():
+            return
+        prog = QProgressDialog("Mengekspor…", "Batal", 0, len(doc_ids), self)
+        prog.setWindowModality(Qt.WindowModal); prog.setMinimumDuration(0)
+        written, problems = self.export_documents(doc_ids, Path(dlg.folder.text()), dlg.formats(), prog)
+        text = f"{len(written)} berkas ditulis ke:\n{dlg.folder.text()}"
+        if problems:
+            text += f"\n\n{len(problems)} masalah:\n" + "\n".join(problems[:20])
+            QMessageBox.warning(self, "Ekspor massal selesai dengan masalah", text)
+        else:
+            QMessageBox.information(self, "Ekspor massal selesai", text)
 
     def raw_ocr_text(self) -> str:
         """Teks OCR murni (tanpa koreksi manual) untuk dokumen aktif."""
