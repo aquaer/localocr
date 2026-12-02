@@ -1,0 +1,19 @@
+[project]
+name = "localocr"
+version = "1.0.0"
+description = "Aplikasi OCR desktop yang berjalan 100% lokal (offline)"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy", "opencv-python-headless", "pillow", "pymupdf", "pytesseract",
+  "python-docx", "symspellpy", "cryptography", "PySide6",
+]
+
+[project.scripts]
+localocr = "localocr.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["localocr*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]

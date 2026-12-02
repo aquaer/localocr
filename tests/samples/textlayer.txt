@@ -1,0 +1,5 @@
+Optical character recognition converts images of printed text into machine-readable characters. Modern engines rely on recurrent neural networks that read a whole line of text at once, which makes them far more robust than older, glyph-by-glyph approaches.
+
+Accuracy depends strongly on the input: resolution of at least 300 DPI, good contrast, straight lines of text, and clean backgrounds all improve results. In 2019, a benchmark of 1,250 scanned pages reported an average word error rate below 3%.
+
+Pre-processing such as deskewing, denoising, and shadow removal is therefore an essential part of any serious document pipeline.
